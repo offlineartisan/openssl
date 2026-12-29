@@ -12,12 +12,63 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include "bio_local.h"
 
 #define DUMP_WIDTH 16
 #define DUMP_WIDTH_LESS_INDENT(i) (DUMP_WIDTH - ((i - (i > 6 ? 6 : i) + 3) / 4))
 
-#define SPACE(buf, pos, n) (sizeof(buf) - (pos) > (n))
+static const char bio_dump_hexdig[] = "0123456789abcdef";
+
+static ossl_inline char *format_offset_hex(char *p, unsigned int off)
+{
+    if (off <= 0xffffU) {
+        p[0] = bio_dump_hexdig[(off >> 12) & 0xfU];
+        p[1] = bio_dump_hexdig[(off >> 8) & 0xfU];
+        p[2] = bio_dump_hexdig[(off >> 4) & 0xfU];
+        p[3] = bio_dump_hexdig[off & 0xfU];
+        return p + 4;
+    } else {
+        unsigned int shift = 16;
+
+        while (shift + 4 < sizeof(off) * 8 && (off >> (shift + 4)) != 0)
+            shift += 4;
+        for (;;) {
+            *p++ = bio_dump_hexdig[(off >> shift) & 0xfU];
+            if (shift == 0)
+                break;
+            shift -= 4;
+        }
+        return p;
+    }
+}
+
+static ossl_inline void format_hex_and_ascii(char *hex, char *ascii,
+    const unsigned char *row, size_t row_len)
+{
+    size_t j;
+
+    for (j = 0; j < row_len; j++) {
+        unsigned char ch = row[j];
+
+        hex[j * 3] = bio_dump_hexdig[ch >> 4];
+        hex[j * 3 + 1] = bio_dump_hexdig[ch & 0xfU];
+        hex[j * 3 + 2] = ' ';
+    }
+    for (j = 0; j < row_len; j++) {
+        unsigned char ch = row[j];
+
+#if !defined(CHARSET_EBCDIC)
+        ascii[j] = ((unsigned char)(ch - ' ') <= (unsigned char)('~' - ' '))
+            ? (char)ch
+            : '.';
+#else
+        ascii[j] = (ch >= os_toascii[' '] && ch <= os_toascii['~'])
+            ? (char)os_toebcdic[ch]
+            : '.';
+#endif /* !defined(CHARSET_EBCDIC) */
+    }
+}
 
 int BIO_dump_cb(int (*cb)(const void *data, size_t len, void *u),
     void *u, const void *s, int len)
@@ -30,65 +81,57 @@ int BIO_dump_indent_cb(int (*cb)(const void *data, size_t len, void *u),
 {
     const unsigned char *s = v;
     int res, ret = 0;
-    char buf[288 + 1];
-    int i, j, rows, n;
-    unsigned char ch;
-    int dump_width;
+    /*
+     * Maximum line: 64 indent + 2 * sizeof(unsigned int) hex offset +
+     * 3 (" - ") + 48 (16 * 3 hex) + 2 ("  ") + 16 ASCII + '\n' + '\0'.
+     */
+    char buf[64 + sizeof(unsigned int) * 2 + 3 + DUMP_WIDTH * 3 + 2 + DUMP_WIDTH + 2];
+    size_t dump_width, offset, ulen;
+
+    if (len <= 0)
+        return 0;
 
     if (indent < 0)
         indent = 0;
     else if (indent > 64)
         indent = 64;
 
-    dump_width = DUMP_WIDTH_LESS_INDENT(indent);
-    rows = len / dump_width;
-    if ((rows * dump_width) < len)
-        rows++;
-    for (i = 0; i < rows; i++) {
-        n = snprintf(buf, sizeof(buf), "%*s%04x - ", indent, "",
-            i * dump_width);
-        if (n < 0 || (size_t)n >= sizeof(buf))
-            return -1;
-        for (j = 0; j < dump_width; j++) {
-            if (SPACE(buf, n, 3)) {
-                if (((i * dump_width) + j) >= len) {
-                    strcpy(buf + n, "   ");
-                } else {
-                    ch = *(s + i * dump_width + j) & 0xff;
-                    snprintf(buf + n, 4, "%02x%c", ch,
-                        j == 7 ? '-' : ' ');
-                }
-                n += 3;
-            }
+    dump_width = (size_t)DUMP_WIDTH_LESS_INDENT(indent);
+    ulen = (size_t)len;
+
+    for (offset = 0; offset < ulen; offset += dump_width) {
+        const unsigned char *row = s + offset;
+        size_t rem = ulen - offset;
+        size_t row_len = rem < dump_width ? rem : dump_width;
+        char *p = buf;
+        char *ascii;
+
+        if (indent > 0) {
+            memset(p, ' ', (size_t)indent);
+            p += indent;
         }
-        if (SPACE(buf, n, 2)) {
-            strcpy(buf + n, "  ");
-            n += 2;
-        }
-        for (j = 0; j < dump_width; j++) {
-            if (((i * dump_width) + j) >= len)
-                break;
-            if (SPACE(buf, n, 1)) {
-                ch = *(s + i * dump_width + j) & 0xff;
-#ifndef CHARSET_EBCDIC
-                buf[n++] = ((ch >= ' ') && (ch <= '~')) ? ch : '.';
-#else
-                buf[n++] = ((ch >= os_toascii[' ']) && (ch <= os_toascii['~']))
-                    ? os_toebcdic[ch]
-                    : '.';
-#endif
-                buf[n] = '\0';
-            }
-        }
-        if (SPACE(buf, n, 1)) {
-            buf[n++] = '\n';
-            buf[n] = '\0';
-        }
+        p = format_offset_hex(p, (unsigned int)offset);
+        p[0] = ' ';
+        p[1] = '-';
+        p[2] = ' ';
+        p += 3;
+
+        ascii = p + dump_width * 3 + 2;
+        format_hex_and_ascii(p, ascii, row, row_len);
+        if (row_len > 7)
+            p[7 * 3 + 2] = '-';
+        if (row_len < dump_width)
+            memset(p + row_len * 3, ' ', (dump_width - row_len) * 3);
+        p[dump_width * 3] = ' ';
+        p[dump_width * 3 + 1] = ' ';
+        ascii[row_len] = '\n';
+        ascii[row_len + 1] = '\0';
+
         /*
          * if this is the last call then update the ddt_dump thing so that we
          * will move the selection point in the debug window
          */
-        res = cb((void *)buf, n, u);
+        res = cb(buf, (size_t)(ascii - buf) + row_len + 1, u);
         if (res < 0)
             return res;
         ret += res;
